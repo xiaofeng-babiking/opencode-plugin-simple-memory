@@ -27,7 +27,8 @@ const parseLine = (line: string): Memory | null => {
   const tsMatch = line.match(/ts=([^\s]+)/)
   const typeMatch = line.match(/type=([^\s]+)/)
   const scopeMatch = line.match(/scope=([^\s]+)/)
-  const contentMatch = line.match(/content="([^"]*(?:\\"[^"]*)*)"/)
+  // Use 's' (dotAll) flag so [^"] matches newlines in legacy multi-line entries
+  const contentMatch = line.match(/content="((?:[^"\\]|\\.)*)"/s)
   const issueMatch = line.match(/issue=([^\s]+)/)
   const tagsMatch = line.match(/tags=([^\s]+)/)
 
@@ -37,7 +38,7 @@ const parseLine = (line: string): Memory | null => {
     ts: tsMatch[1],
     type: typeMatch[1],
     scope: scopeMatch[1],
-    content: contentMatch?.[1]?.replace(/\\"/g, '"') || "",
+    content: contentMatch?.[1]?.replace(/\\n/g, '\n').replace(/\\\\/g, '\\').replace(/\\"/g, '"') || "",
     issue: issueMatch?.[1],
     tags: tagsMatch?.[1]?.split(","),
   }
@@ -78,7 +79,7 @@ const remember = tool({
     const ts = new Date().toISOString()
     const issue = args.issue ? ` issue=${args.issue}` : ""
     const tags = args.tags?.length ? ` tags=${args.tags.join(",")}` : ""
-    const content = args.content.replace(/"/g, '\\"')
+    const content = args.content.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/"/g, '\\"')
     const line = `ts=${ts} type=${args.type} scope=${args.scope} content="${content}"${issue}${tags}\n`
 
     const file = getMemoryFile()
@@ -89,31 +90,52 @@ const remember = tool({
   },
 })
 
+const splitLogfmtEntries = (text: string): string[] => {
+  const entries: string[] = []
+  const lines = text.split("\n")
+  let current = ""
+
+  for (const line of lines) {
+    if (line.match(/^ts=\d{4}-\d{2}-\d{2}T/)) {
+      // New entry starts — flush previous if any
+      if (current) entries.push(current)
+      current = line
+    } else if (current) {
+      // Continuation of a multi-line entry
+      current += "\n" + line
+    }
+    // else: orphan line before any ts= entry, skip
+  }
+  if (current) entries.push(current)
+
+  return entries.filter(Boolean)
+}
+
 const getAllMemories = async (): Promise<Memory[]> => {
   const glob = new Bun.Glob("*.logfmt")
   const files = await Array.fromAsync(glob.scan(MEMORY_DIR))
 
   if (!files.length) return []
 
-  const lines: string[] = []
+  const entries: string[] = []
   for (const filename of files) {
     if (filename === "deletions.logfmt") continue // skip audit log
     const file = Bun.file(`${MEMORY_DIR}/${filename}`)
     const text = await file.text()
-    lines.push(...text.trim().split("\n").filter(Boolean))
+    entries.push(...splitLogfmtEntries(text))
   }
 
-  return lines.map(parseLine).filter((m): m is Memory => m !== null)
+  return entries.map(parseLine).filter((m): m is Memory => m !== null)
 }
 
 const logDeletion = async (memory: Memory, reason: string) => {
   await ensureDir()
   const ts = new Date().toISOString()
-  const content = memory.content.replace(/"/g, '\\"')
+  const content = memory.content.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/"/g, '\\"')
   const originalTs = memory.ts
   const issue = memory.issue ? ` issue=${memory.issue}` : ""
   const tags = memory.tags?.length ? ` tags=${memory.tags.join(",")}` : ""
-  const escapedReason = reason.replace(/"/g, '\\"')
+  const escapedReason = reason.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/"/g, '\\"')
   const line = `ts=${ts} action=deleted original_ts=${originalTs} type=${memory.type} scope=${memory.scope} content="${content}" reason="${escapedReason}"${issue}${tags}\n`
 
   const file = Bun.file(`${MEMORY_DIR}/deletions.logfmt`)
@@ -190,20 +212,20 @@ const update = tool({
     if (!files.length) return "No memory files found"
 
     // Find matching memories
-    const matches: { memory: Memory; filepath: string; lineIndex: number }[] = []
+    const matches: { memory: Memory; filepath: string; entryIndex: number }[] = []
 
     for (const filename of files) {
       if (filename === "deletions.logfmt") continue
       const filepath = `${MEMORY_DIR}/${filename}`
       const file = Bun.file(filepath)
       const text = await file.text()
-      const lines = text.split("\n")
+      const entries = splitLogfmtEntries(text)
 
-      lines.forEach((line, lineIndex) => {
-        const memory = parseLine(line)
+      entries.forEach((entry, entryIndex) => {
+        const memory = parseLine(entry)
         if (!memory) return
         if (memory.scope === args.scope && memory.type === args.type) {
-          matches.push({ memory, filepath, lineIndex })
+          matches.push({ memory, filepath, entryIndex })
         }
       })
     }
@@ -241,18 +263,18 @@ const update = tool({
     // Update the memory
     const file = Bun.file(target.filepath)
     const text = await file.text()
-    const lines = text.split("\n")
+    const entries = splitLogfmtEntries(text)
 
     const ts = new Date().toISOString()
     const issue = args.issue !== undefined ? args.issue : target.memory.issue
     const tags = args.tags !== undefined ? args.tags : target.memory.tags
     const issueStr = issue ? ` issue=${issue}` : ""
     const tagsStr = tags?.length ? ` tags=${tags.join(",")}` : ""
-    const content = args.content.replace(/"/g, '\\"')
-    const newLine = `ts=${ts} type=${args.type} scope=${args.scope} content="${content}"${issueStr}${tagsStr}`
+    const content = args.content.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/"/g, '\\"')
+    const newEntry = `ts=${ts} type=${args.type} scope=${args.scope} content="${content}"${issueStr}${tagsStr}`
 
-    lines[target.lineIndex] = newLine
-    await Bun.write(target.filepath, lines.join("\n"))
+    entries[target.entryIndex] = newEntry
+    await Bun.write(target.filepath, entries.join("\n") + "\n")
 
     return `Updated ${args.type} in ${args.scope}: "${args.content}"`
   },
@@ -318,9 +340,9 @@ const forget = tool({
       const filepath = `${MEMORY_DIR}/${filename}`
       const file = Bun.file(filepath)
       const text = await file.text()
-      const lines = text.split("\n")
-      const filtered = lines.filter((line) => {
-        const memory = parseLine(line)
+      const entries = splitLogfmtEntries(text)
+      const filtered = entries.filter((entry) => {
+        const memory = parseLine(entry)
         if (!memory) return true
         if (memory.scope === args.scope && memory.type === args.type) {
           deleted++
@@ -329,8 +351,8 @@ const forget = tool({
         }
         return true
       })
-      if (filtered.length !== lines.length) {
-        await Bun.write(filepath, filtered.join("\n"))
+      if (filtered.length !== entries.length) {
+        await Bun.write(filepath, filtered.join("\n") + "\n")
       }
     }
 
